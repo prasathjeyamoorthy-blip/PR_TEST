@@ -1,0 +1,130 @@
+name: PR Review Override
+
+on:
+  issue_comment:
+    types: [created]
+
+# Needed so gh CLI can post comments and submit reviews
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write      # needed to post reply comments on the issue/PR thread
+
+jobs:
+  override:
+    name: Human Override — /override-approve
+    runs-on: ubuntu-latest
+
+    # Only act on comments that:
+    #   1. Are on a pull request (not a plain issue)
+    #   2. Contain /override-approve on its own line (case-insensitive)
+    if: |
+      github.event.issue.pull_request != null &&
+      contains(github.event.comment.body, '/override-approve')
+
+    steps:
+      # -------------------------------------------------------------------
+      # 1. Verify the comment actually contains /override-approve on its
+      #    own line.  The `if:` above does a loose contains() check first
+      #    (required for job-level filtering); here we do the exact match.
+      # -------------------------------------------------------------------
+      - name: Validate trigger phrase
+        id: trigger
+        run: |
+          COMMENT_BODY=$(cat << 'COMMENT_EOF'
+          ${{ github.event.comment.body }}
+          COMMENT_EOF
+          )
+
+          # Match /override-approve on its own line, case-insensitive
+          if echo "$COMMENT_BODY" | grep -iqE '^\s*/override-approve\s*$'; then
+            echo "matched=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "matched=false" >> "$GITHUB_OUTPUT"
+            echo "Comment contains '/override-approve' but not on its own line — ignoring."
+          fi
+
+      # -------------------------------------------------------------------
+      # 2. Check the commenter's permission via the GitHub API.
+      #    Only admin or write roles may execute the override.
+      #    IMPORTANT: always verify server-side — never trust client input.
+      # -------------------------------------------------------------------
+      - name: Check commenter permission
+        if: steps.trigger.outputs.matched == 'true'
+        id: permission
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          COMMENTER="${{ github.event.comment.user.login }}"
+          OWNER="${{ github.repository_owner }}"
+          REPO="${{ github.event.repository.name }}"
+
+          echo "Checking permission for: $COMMENTER"
+
+          # gh api exits non-zero on 404 (user is not a collaborator)
+          PERMISSION_JSON=$(gh api \
+            "repos/$OWNER/$REPO/collaborators/$COMMENTER/permission" \
+            2>/dev/null || echo '{"permission":"none"}')
+
+          PERMISSION=$(echo "$PERMISSION_JSON" | python3 -c \
+            "import json,sys; print(json.load(sys.stdin).get('permission','none'))")
+
+          echo "Permission level: $PERMISSION"
+          echo "permission=$PERMISSION" >> "$GITHUB_OUTPUT"
+
+          if [ "$PERMISSION" = "admin" ] || [ "$PERMISSION" = "write" ]; then
+            echo "authorized=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "authorized=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # -------------------------------------------------------------------
+      # 3a. AUTHORIZED — submit the approval review
+      # -------------------------------------------------------------------
+      - name: Submit approval (authorized)
+        if: |
+          steps.trigger.outputs.matched == 'true' &&
+          steps.permission.outputs.authorized == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PR_NUMBER="${{ github.event.issue.number }}"
+          COMMENTER="${{ github.event.comment.user.login }}"
+          COMMENT_URL="${{ github.event.comment.html_url }}"
+          REPO="${{ github.repository }}"
+
+          BODY="**Manual override approved** by @${COMMENTER}. ✅
+
+This approval was issued via the \`/override-approve\` command in response to a bot review verdict.
+
+Original override request: ${COMMENT_URL}
+
+> _This is a human-authorized override. The automated static analysis findings still apply — please ensure they have been reviewed._"
+
+          gh pr review "$PR_NUMBER" \
+            --repo "$REPO" \
+            --approve \
+            --body "$BODY"
+
+          echo "Override approval submitted for PR #$PR_NUMBER by $COMMENTER."
+
+      # -------------------------------------------------------------------
+      # 3b. NOT AUTHORIZED — post a rejection reply, submit no review
+      # -------------------------------------------------------------------
+      - name: Reject unauthorized override attempt
+        if: |
+          steps.trigger.outputs.matched == 'true' &&
+          steps.permission.outputs.authorized != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PR_NUMBER="${{ github.event.issue.number }}"
+          COMMENTER="${{ github.event.comment.user.login }}"
+          REPO="${{ github.repository }}"
+          PERMISSION="${{ steps.permission.outputs.permission }}"
+
+          gh pr comment "$PR_NUMBER" \
+            --repo "$REPO" \
+            --body "Sorry @${COMMENTER}, the \`/override-approve\` command requires **write** or **admin** access to this repository. Your current permission level is \`${PERMISSION}\`. No review has been submitted."
+
+          echo "Rejected override attempt from $COMMENTER (permission: $PERMISSION)."

@@ -1,0 +1,297 @@
+name: AI PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+
+# Needed so gh CLI can post comments and submit reviews
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    name: Static Analysis + AI Review
+    runs-on: ubuntu-latest
+
+    # -----------------------------------------------------------------------
+    # Early-exit conditions — skip the whole job without doing any work
+    # -----------------------------------------------------------------------
+    if: |
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.user.type != 'Bot'
+
+    steps:
+      # ---------------------------------------------------------------------
+      # 0. Check whether all changed files are doc/lock-only
+      #    If so, skip every subsequent step by setting an output flag.
+      # ---------------------------------------------------------------------
+      - name: Check if PR touches only ignored paths
+        id: path_check
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { data: files } = await github.rest.pulls.listFiles({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.payload.pull_request.number,
+            });
+
+            const ignoredPatterns = [
+              /\.md$/i,
+              /^docs\//i,
+              /package-lock\.json$/,
+              /yarn\.lock$/,
+              /pnpm-lock\.yaml$/,
+              /Pipfile\.lock$/,
+              /poetry\.lock$/,
+              /Gemfile\.lock$/,
+              /composer\.lock$/,
+              /^\.github\/(?!workflows)/,   // github config files, but NOT workflow changes
+            ];
+
+            const reviewableFiles = files.filter(f =>
+              !ignoredPatterns.some(re => re.test(f.filename))
+            );
+
+            if (reviewableFiles.length === 0) {
+              console.log('All changed files match ignore patterns — skipping review.');
+              core.setOutput('skip', 'true');
+            } else {
+              console.log(`${reviewableFiles.length} reviewable file(s) found.`);
+              core.setOutput('skip', 'false');
+            }
+
+      # ---------------------------------------------------------------------
+      # 1. Checkout (full history so git diff works correctly)
+      # ---------------------------------------------------------------------
+      - name: Checkout repository
+        if: steps.path_check.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ---------------------------------------------------------------------
+      # 2. Detect languages present in the repo
+      # ---------------------------------------------------------------------
+      - name: Detect languages
+        if: steps.path_check.outputs.skip != 'true'
+        id: detect_lang
+        run: |
+          HAS_JS=false
+          HAS_TS=false
+          HAS_PY=false
+
+          if find . -name '*.js' -o -name '*.jsx' -o -name '*.mjs' -o -name '*.cjs' \
+               | grep -qv node_modules 2>/dev/null; then
+            HAS_JS=true
+          fi
+          if find . -name '*.ts' -o -name '*.tsx' \
+               | grep -qv node_modules 2>/dev/null; then
+            HAS_TS=true
+          fi
+          if find . -name '*.py' | grep -qv '__pycache__' 2>/dev/null; then
+            HAS_PY=true
+          fi
+
+          echo "has_js=$HAS_JS"   >> "$GITHUB_OUTPUT"
+          echo "has_ts=$HAS_TS"   >> "$GITHUB_OUTPUT"
+          echo "has_py=$HAS_PY"   >> "$GITHUB_OUTPUT"
+
+          echo "JS: $HAS_JS | TS: $HAS_TS | Python: $HAS_PY"
+
+      # ---------------------------------------------------------------------
+      # 3a. ESLint (only when JS or TS files are present)
+      # ---------------------------------------------------------------------
+      - name: Run ESLint
+        if: |
+          steps.path_check.outputs.skip != 'true' &&
+          (steps.detect_lang.outputs.has_js == 'true' ||
+           steps.detect_lang.outputs.has_ts == 'true')
+        run: |
+          # Install ESLint locally if not already present
+          if ! npx --no-install eslint --version > /dev/null 2>&1; then
+            npm install --no-save eslint@latest
+          fi
+
+          # Create a minimal flat config if none exists (ESLint 9+)
+          if [ ! -f eslint.config.js ] && [ ! -f eslint.config.mjs ] && \
+             [ ! -f .eslintrc.js ] && [ ! -f .eslintrc.json ] && \
+             [ ! -f .eslintrc.yml ] && [ ! -f .eslintrc.yaml ]; then
+            cat > eslint.config.js << 'EOF'
+          import js from "@eslint/js";
+          export default [js.configs.recommended];
+          EOF
+            npm install --no-save @eslint/js
+          fi
+
+          npx eslint . \
+            --ext .js,.jsx,.mjs,.cjs,.ts,.tsx \
+            --format json \
+            --output-file eslint_results.json \
+            --no-error-on-unmatched-pattern \
+            --ignore-pattern node_modules/ \
+            --ignore-pattern dist/ \
+            --ignore-pattern build/ \
+            || true
+
+          # Ensure the file exists even if ESLint found nothing
+          [ -f eslint_results.json ] || echo '[]' > eslint_results.json
+
+      - name: Create empty ESLint results (language not present)
+        if: |
+          steps.path_check.outputs.skip != 'true' &&
+          steps.detect_lang.outputs.has_js != 'true' &&
+          steps.detect_lang.outputs.has_ts != 'true'
+        run: echo '[]' > eslint_results.json
+
+      # ---------------------------------------------------------------------
+      # 3b. Flake8 (only when Python files are present)
+      # ---------------------------------------------------------------------
+      - name: Run Flake8
+        if: |
+          steps.path_check.outputs.skip != 'true' &&
+          steps.detect_lang.outputs.has_py == 'true'
+        run: |
+          pip install --quiet flake8
+
+          # Run flake8 and convert its output to JSON manually
+          # (flake8 doesn't natively emit JSON; we produce a simple array)
+          flake8 --format='%(path)s::%(row)d::%(col)d::%(code)s::%(text)s' \
+            --exclude=.git,__pycache__,.venv,venv,node_modules \
+            . > flake8_raw.txt 2>&1 || true
+
+          python3 - << 'PYEOF'
+          import json, os
+
+          findings = []
+          raw_file = "flake8_raw.txt"
+          if os.path.exists(raw_file):
+              with open(raw_file) as fh:
+                  for line in fh:
+                      line = line.strip()
+                      if not line:
+                          continue
+                      parts = line.split("::", 4)
+                      if len(parts) == 5:
+                          findings.append({
+                              "path": parts[0],
+                              "row": int(parts[1]),
+                              "col": int(parts[2]),
+                              "code": parts[3],
+                              "text": parts[4],
+                          })
+                      else:
+                          findings.append({"raw": line})
+
+          with open("flake8_results.json", "w") as fh:
+              json.dump(findings, fh, indent=2)
+          PYEOF
+
+      - name: Create empty Flake8 results (language not present)
+        if: |
+          steps.path_check.outputs.skip != 'true' &&
+          steps.detect_lang.outputs.has_py != 'true'
+        run: echo '[]' > flake8_results.json
+
+      # ---------------------------------------------------------------------
+      # 4. Semgrep — always run for security/bug patterns, any language
+      # ---------------------------------------------------------------------
+      - name: Run Semgrep
+        if: steps.path_check.outputs.skip != 'true'
+        run: |
+          pip install --quiet semgrep
+
+          semgrep scan \
+            --config auto \
+            --json \
+            --output semgrep_results.json \
+            --exclude node_modules \
+            --exclude .git \
+            --exclude __pycache__ \
+            --exclude dist \
+            --exclude build \
+            --quiet \
+            . || true
+
+          # Ensure file exists
+          [ -f semgrep_results.json ] || echo '{"results":[]}' > semgrep_results.json
+
+      # ---------------------------------------------------------------------
+      # 5. Capture the PR diff
+      # ---------------------------------------------------------------------
+      - name: Capture PR diff
+        if: steps.path_check.outputs.skip != 'true'
+        run: |
+          BASE_BRANCH="${{ github.event.pull_request.base.ref }}"
+          git fetch origin "$BASE_BRANCH" --depth=1
+          git diff "origin/$BASE_BRANCH"...HEAD > pr_diff.txt || true
+          echo "Diff size: $(wc -c < pr_diff.txt) bytes"
+
+      # ---------------------------------------------------------------------
+      # 6. Run review.py — calls Groq, writes verdict.txt + review_output.md
+      # ---------------------------------------------------------------------
+      - name: Run AI review script
+        if: steps.path_check.outputs.skip != 'true'
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: python3 scripts/review.py
+
+      # ---------------------------------------------------------------------
+      # 7. Post the review comment on the PR
+      # ---------------------------------------------------------------------
+      - name: Post review comment
+        if: steps.path_check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -f review_output.md ]; then
+            gh pr comment "${{ github.event.pull_request.number }}" \
+              --repo "${{ github.repository }}" \
+              --body-file review_output.md
+          else
+            echo "review_output.md not found — skipping comment."
+          fi
+
+      # ---------------------------------------------------------------------
+      # 8. Submit the GitHub review (approve or request changes)
+      #    Skip entirely if verdict is 'unavailable'
+      # ---------------------------------------------------------------------
+      - name: Submit GitHub review
+        if: steps.path_check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ ! -f verdict.txt ]; then
+            echo "verdict.txt not found — skipping review submission."
+            exit 0
+          fi
+
+          VERDICT=$(cat verdict.txt | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+          echo "Verdict: $VERDICT"
+
+          if [ "$VERDICT" = "approve" ]; then
+            gh pr review "${{ github.event.pull_request.number }}" \
+              --repo "${{ github.repository }}" \
+              --approve \
+              --body "Automated review: no issues found. ✅"
+
+          elif [ "$VERDICT" = "request_changes" ]; then
+            gh pr review "${{ github.event.pull_request.number }}" \
+              --repo "${{ github.repository }}" \
+              --request-changes \
+              --body "Automated review: issues found — see the comment above. ⚠️"
+
+          else
+            # unavailable — post nothing further, exit cleanly
+            echo "Verdict is 'unavailable' — skipping review submission. Workflow exits cleanly."
+          fi
+
+      # ---------------------------------------------------------------------
+      # 9. Report skip (docs-only PR)
+      # ---------------------------------------------------------------------
+      - name: Report skipped review
+        if: steps.path_check.outputs.skip == 'true'
+        run: |
+          echo "PR touches only documentation or lock files — AI review skipped."
